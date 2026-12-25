@@ -1,0 +1,545 @@
+================================================================================
+CSV CLASSES - REFERENCE
+================================================================================
+
+Package:   com._3astec.data.csv
+Needs:     Java 17 or later. No external libraries.
+Updated:   25 December 2026
+
+CONTENTS
+
+  1. Overview
+  2. CSVTable   - load a table, hand out records, change them, write them back
+  3. CSVReader  - read a file one record at a time and detect the types
+  4. CSVWriter  - write a file one row at a time
+  5. CSV        - low-level parsing and writing of plain text values
+  6. File format rules
+  7. Error messages
+  8. Complete example
+  9. Using the jar file, and compiling
+
+
+================================================================================
+1. OVERVIEW
+================================================================================
+
+  Class       Use it when
+  ----------  ------------------------------------------------------------------
+  CSVTable    The whole file fits in memory, and you want to go through the
+              records, change them, or save them back.
+  CSVReader   The file is very large, or you only need to read it once.
+  CSVWriter   You are creating a new CSV file.
+  CSV         You want plain text values, with no header and no types.
+
+How they work together:
+
+  file --> CSVReader --> CSVTable --> CSVWriter --> file
+
+  CSVTable.load() reads with CSVReader. CSVTable.save() writes with CSVWriter.
+  The older methods CSVTable.read() and CSVTable.write() use CSV instead.
+
+One at a time:
+
+  CSVReader, CSVWriter and CSVTable take turns. While one of them reads or
+  writes a file, every other read or write of that file waits, in other threads
+  and in other programs. You do not have to do anything for this.
+
+  - The file is reserved from when a CSVReader or CSVWriter is created until it
+    is closed. A CSVReader also frees it after the last record. Always close
+    them, or the others keep waiting.
+  - CSVTable reserves the file only while it loads and while it saves.
+  - A thread cannot wait for itself. Opening a file that is still open in the
+    same thread gives an IllegalStateException at once.
+  - After 5 minutes of waiting you get an error instead.
+  - If a program ends or crashes, the file is free again.
+  - Other programs, such as Excel, do not take turns. Neither does the CSV
+    class, as it does not know which file it works on.
+  - A small extra file is made next to each CSV file, such as
+    patients.csv.lock. It stays there. Do not delete it while a program is
+    using the CSV file. In a read-only folder, reading works without it.
+  - Use files on a disk of the same computer. Locks on network folders are not
+    always reliable.
+
+Two small types are used by all of them:
+
+  CSVReader.CSVRecord   one record (one row of the file)
+  CSVReader.Field       one value in a record
+
+
+================================================================================
+2. CSVTable
+================================================================================
+
+Keeps a whole CSV file in memory. It hands out records one at a time or in
+batches, lets you change them, and writes the table back to the same file.
+
+LOADING
+
+  static CSVTable load(Path file, String... dateFormats)
+  static CSVTable load(Path file, char delimiter, String... dateFormats)
+      Loads the file. The first line must hold the column names. The delimiter
+      is a comma unless you give another one, and save() uses the same one.
+      Date formats are optional; see DATE FORMATS in section 3.
+
+      CSVTable.load(file)
+      CSVTable.load(file, ';')
+      CSVTable.load(file, "MM/dd/yyyy HH:mm:ss")
+      CSVTable.load(file, ';', "dd/MM/yyyy", "HH:mm")
+
+READING RECORDS
+
+  CSVRecord next()
+      Hands out the next record, or null when none are left.
+
+  List<CSVRecord> nextBatch(int size)
+      Hands out up to size records. The last batch may be smaller. An empty
+      list means none are left. The size must be at least 1.
+
+  int remaining()
+      How many records have not been handed out yet.
+
+  void reset()
+      Starts again from the first record.
+
+  List<CSVRecord> records()
+      A copy of the list of all records. Does not affect next() or nextBatch().
+
+  List<String> columns()
+      The column names, in file order.
+
+  next() and nextBatch() share one position, so you can mix them.
+
+CHANGING RECORDS
+
+  CSVRecord add(Object... values)
+      Adds a record at the end and returns it. Give one value per column, in
+      column order. null means empty.
+
+  CSVRecord set(CSVRecord record, String column, Object value)
+      Changes one value and returns the new version of the record. The record
+      you passed in keeps its old values. null makes the value empty.
+
+  void remove(CSVRecord record)
+      Removes the record.
+
+  Use set() and remove() only with records that came from the same table.
+
+  If you gave load() a date format, add() and set() write dates in that format.
+  The type must match: a LocalDateTime needs a format with a date and a time, a
+  LocalDate needs one with only a date. Otherwise it is written as 2026-12-10.
+
+WRITING THE TABLE BACK
+
+  void save()
+      Writes the whole table back to the file it was loaded from.
+
+  void close()
+      Saves the table if it has unsaved changes. Java calls it for you at the
+      end of a try (...) block.
+
+  Important:
+  - Java has no destructors. A table that is neither saved nor closed loses
+    its changes.
+  - If an error ends the try block, close() still runs, and the changes made
+    before the error are saved. To save only when everything succeeded, leave
+    out the try and call save() at the end.
+  - The table is written to a temporary file first (the file name plus .tmp),
+    which then replaces the original. If saving fails, the original is kept
+    and you can call save() again.
+  - Saving replaces the whole file. Anything another program wrote to it
+    after you loaded the table is lost.
+
+  - A table loaded with loadShared() does keep what other programs wrote; see
+    SHARING A FILE BETWEEN PROGRAMS below.
+
+THREADS
+
+  Several threads can use one table. No record is handed out twice. Threads can
+  also share one CSVReader or one CSVWriter.
+
+  int processAll(int threads, RecordAction action)
+      Starts the threads, hands every remaining record to one of them, and
+      waits until all are done. Returns how many records were processed. If the
+      action fails for a record, the work stops and you get that error.
+
+      table.processAll(4, record -> {
+          table.set(record, "status", "done");
+      });
+
+SHARING A FILE BETWEEN PROGRAMS
+
+  Taking turns does not protect the time between load() and save(). If another
+  program saves in between, your save() replaces its changes. With loadShared()
+  the changes of all programs are kept. Each program locks only the records it
+  is working on, so the rest stays free for the others.
+
+  static CSVTable loadShared(Path file, String... dateFormats)
+  static CSVTable loadShared(Path file, char delimiter, String... dateFormats)
+      Loads a file that other programs may change too. Always close the table.
+
+  boolean lock(CSVRecord record)
+      Locks one record, without waiting. false means that another program has
+      locked it, or has changed or removed it since you loaded the table.
+
+  void unlock(CSVRecord record)
+      Frees a record. A record with unsaved changes stays locked until saved.
+
+  Example, which can run in several programs at once:
+
+      try (CSVTable table = CSVTable.loadShared(file)) {
+          table.processAll(4, record -> {
+              if (record.text("status").equals("new")) {
+                  table.set(record, "status", "done");
+              }
+          });
+      }
+
+  How a shared table behaves:
+  - next(), nextBatch() and processAll() lock each record they hand out. They
+    leave out records that another program changed or removed.
+  - Records that another program has locked are kept for last. When only those
+    are left, next() returns null and remaining() is not 0. Call next() or
+    processAll() again later to try them again.
+  - set() and remove() lock the record themselves. If that is not possible they
+    give an IllegalStateException. Use lock() to ask first.
+  - save() puts only your changes into the file and keeps those of the other
+    programs. It frees the records it wrote. close() frees all.
+  - The table does not show changes made by others. Load it again to see them.
+  - If a program ends or crashes, its locks are freed. Its unsaved changes are
+    lost.
+
+  Important:
+  - Every program that changes the file must use loadShared(). Excel, load(),
+    CSVTable.write() and CSVWriter ignore the locks on records. If one of them
+    changes a record that you changed too, save() gives an error and leaves the
+    file as it is.
+  - To have each record done by only one program, mark it in the file, like
+    status in the example. A record that nobody changed can be handed out again
+    by another program once it is free.
+
+  - If saving fails inside close(), the changes are lost. Call save() first if
+    you want to be able to try again.
+  - Locking slows down when one program holds many locks: about 1 second for
+    5,000 records, but 7 for 20,000. Save or unlock every few thousand.
+
+WHOLE FILES AS TEXT
+
+  These older methods treat every value as text, and always use a comma.
+
+  static List<Row> read(Path file, List<String> requiredColumns)
+      Reads a file and checks that it has the required columns.
+
+  static void write(Path file, List<String> header, List<List<String>> rows)
+      Writes a file, replacing it safely through a temporary file.
+
+  CSVTable.Row is one row returned by read():
+
+    String get(String column)        the trimmed text; "" when empty or missing
+    String required(String column)   the same, but an error when empty
+    int number()                     position in the file, header = 1
+    IllegalStateException error(String message)
+                                     makes an error naming the file and row
+
+
+================================================================================
+3. CSVReader
+================================================================================
+
+Reads a CSV file one record at a time, so it can read files that are too large
+for memory. Close it when you are done, or use it in a try (...) block.
+
+HOW IT WORKS
+
+  1. Reads a line into a string. When a quoted value contains line breaks, the
+     lines it covers are joined first.
+  2. Splits the string at the delimiter into an array of strings.
+  3. Checks the characters of each string to detect its type.
+  4. Converts the values and puts them into one CSVRecord.
+
+METHODS
+
+  CSVReader(Path file, String... dateFormats)
+  CSVReader(Path file, char delimiter, String... dateFormats)
+      Opens the file and reads the column names from the first line. Date
+      formats are optional; see DATE FORMATS below.
+
+  CSVRecord readRecord()
+      The next record, or null at the end of the file.
+
+  List<String> columns()
+      The column names, in file order.
+
+  void close()
+      Closes the file.
+
+  static List<CSVRecord> readAll(Path file, String... dateFormats)
+      Reads a whole comma-separated file in one call.
+
+  static FieldType detectType(String text)
+      The type that a text would get when no date formats are given.
+
+CSVReader.CSVRecord
+
+  Object value(String column)     the converted value; null when empty
+  String text(String column)      the original text, whatever its type
+  Field field(String column)      the whole field
+  List<Field> fields()            all fields, in column order
+  int lineNumber()                the line the record starts on; a record added
+                                  to a CSVTable gets the next unused number
+
+CSVReader.Field
+
+  String name()      the column name
+  FieldType type()   the detected type
+  Object value()     the converted value
+  String text()      the original text
+
+DETECTED TYPES (CSVReader.FieldType)
+
+  Type        Java class      Examples
+  ----------  --------------  --------------------------------------------------
+  EMPTY       null            nothing, or only spaces
+  INTEGER     Long            42   -7
+  DECIMAL     BigDecimal      12.50   -0.5
+  BOOLEAN     Boolean         true   FALSE
+  DATE        LocalDate       2026-12-10
+  TIME        LocalTime       09:00   09:00:30
+  DATE_TIME   LocalDateTime   2026-12-10T09:00:30   2026-12-10 09:00
+  TEXT        String          everything else
+
+  These stay TEXT on purpose:
+
+  0123456789            the leading zero would be lost (phone numbers)
+  numbers over 18 digits, without a decimal point
+                        too long for a Long
+  10/12/2026            day and month order is not clear (give a date format)
+  2026-02-30            the date does not exist
+  1,250.50   1e5   yes  not in a recognised format
+
+  The type is detected for each value, not for each column. One column can hold
+  INTEGER in one row and TEXT or EMPTY in another. Use text() when you always
+  want a String.
+
+DATE FORMATS
+
+  Dates such as 2026-12-10 are always recognised. If a file writes them in
+  another way, give the format when you open it:
+
+  Format                  Matches
+  ----------------------  ------------------------------------------------------
+  MM/dd/yyyy HH:mm:ss     02/27/2018 14:19:22
+  dd/MM/yyyy              27/02/2018
+  DD/MM/YYYY              27/02/2018 (the same format in capitals)
+  dd/MM/yyyy HH:mm:ss     27/02/2018 14:19:22
+  d/M/yyyy                7/2/2018 and 07/02/2018
+  dd-MMM-yyyy             27-Feb-2018 (English month names, any capitals)
+  hh:mm a                 02:19 PM
+
+  yyyy  year                      HH  hour, 00 to 23
+  MM    month as a number         hh  hour, 01 to 12, together with a
+  MMM   month name, such as Feb   mm  minutes (small letters)
+  dd    day                       ss  seconds
+  a     AM or PM
+
+  - The value becomes a DATE, TIME or DATE_TIME, and text() still returns it as
+    it is written in the file.
+  - The whole value must fit the format. A value that does not fit, or a date
+    that does not exist, is treated as if no format was given.
+  - You can give several formats. The first one that fits is used, so do not
+    give both dd/MM/yyyy and MM/dd/yyyy for one file.
+  - The formats apply to every column. Without separators, as in yyyyMMdd, a
+    plain number such as 20180227 also becomes a date.
+  - yy means the years 2000 to 2099.
+  - The day and the year may be in capitals: DD and YYYY. The other letters must
+    be exactly as in the table, because MM is the month and mm is minutes.
+  - A wrong format gives an error at once. This includes hh without a, which
+    cannot tell morning from afternoon.
+
+
+================================================================================
+4. CSVWriter
+================================================================================
+
+Writes a CSV file one row at a time. Close it when you are done, or use it in a
+try (...) block. Otherwise the last rows may be missing from the file.
+
+  CSVWriter(Path file, List<String> columns)
+  CSVWriter(Path file, List<String> columns, char delimiter)
+      Creates the file and writes the column names.
+
+  void writeRow(Object... values)
+      Writes one row. Give one value per column, in column order. null is
+      written as an empty value.
+
+  void writeRecord(CSVRecord record)
+      Writes a record from CSVReader or CSVTable. Values are matched by column
+      name, so the new file can have fewer columns or another order.
+
+  void writeRecords(List<CSVRecord> records)
+      Writes several records, such as a batch from CSVTable.
+
+  void close()
+      Finishes and closes the file.
+
+  Important:
+  - An existing file is replaced as soon as the CSVWriter is created. If others
+    are reading or writing it, the CSVWriter waits for them first.
+  - CSV files do not store types. The text "123" comes back as an INTEGER.
+
+
+================================================================================
+5. CSV
+================================================================================
+
+The low-level class. It works with any Reader or Writer, always uses a comma,
+and treats every value as text. It does not treat the first row as a header.
+
+  static List<List<String>> parse(Reader reader)
+      Reads all rows. Each row is a list of texts.
+
+  static void write(Writer out, List<List<String>> rows)
+      Writes all rows. null is written as an empty value.
+
+
+================================================================================
+6. FILE FORMAT RULES
+================================================================================
+
+  - Files are UTF-8. In Excel, save as "CSV UTF-8 (Comma delimited)".
+  - CSVWriter and CSVTable add a byte order mark (an invisible character at the
+    start) so that Excel shows Arabic correctly. It is skipped when reading.
+  - A value that contains the delimiter, a double quote or a line break must be
+    in double quotes. A double quote inside it is written twice:
+        "He said ""hello"", then left"
+    CSVWriter does this for you, and also quotes values that start or end with
+    a space.
+  - Blank lines are skipped.
+  - With CSVReader and CSVTable.load(), every row must have as many values as
+    the header. CSVTable.read() accepts shorter and longer rows.
+  - CSVReader and CSVTable.load() turn every line break inside a value
+    into \n.
+
+
+================================================================================
+7. ERROR MESSAGES
+================================================================================
+
+Problems with a file give an IOException. Mistakes in the calling code, such as
+a wrong column name or number of values, give an IllegalArgumentException.
+
+  Message                             What to do
+  ----------------------------------  ------------------------------------------
+  is empty; it needs a header row     Add a first line with the column names.
+  has 3 fields but the header has 2   Look for a missing or extra delimiter on
+                                      that line, or a value that needs quotes.
+  a quoted field is never closed      Add the missing closing double quote.
+  has a quote in the middle           Put the whole value in double quotes and
+                                      write each quote inside it twice.
+  unexpected 'x' after the closing    Remove the text after the closing quote,
+  quote                               or write the quote inside twice.
+  is not UTF-8 text                   Save the file again as UTF-8.
+  Could not save ... Is it open in    Close the file in the other program, then
+  Excel or another program?           save again.
+  There is no column named 'x'        Check the spelling. Capital and small
+                                      letters are different.
+  Got 2 values for 3 columns          Give one value for each column.
+  Record 5 is not in the table        The record was removed already, or it came
+                                      from another table.
+  '...' is not a complete date or     Check the letters in the date format. See
+  time format                         DATE FORMATS in section 3.
+
+  ... is still open in this thread    Close the CSVReader or CSVWriter of that
+                                      file before you open it again.
+  Waited too long for ...             A program or thread did not close the file
+                                      within 5 minutes. Close it there.
+
+Only for a table loaded with loadShared():
+
+  Record 5 is locked by another       Try again later, or use lock() to ask
+  process                             first.
+  Record 5 was changed or removed     Load the table again and repeat the
+  by another process                  change.
+  ... was changed by a program that   Close Excel or the other program, load the
+  does not use loadShared()           table again and repeat the change.
+
+
+================================================================================
+8. COMPLETE EXAMPLE
+================================================================================
+
+This program creates people.csv in the current folder, changes it, and prints
+it. Save it as Example.java.
+
+---- Example.java --------------------------------------------------------------
+import com._3astec.data.csv.CSVReader;
+import com._3astec.data.csv.CSVReader.CSVRecord;
+import com._3astec.data.csv.CSVTable;
+import com._3astec.data.csv.CSVWriter;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.List;
+
+public class Example {
+    public static void main(String[] args) throws IOException {
+        Path file = Path.of("people.csv");
+
+        // Create a file
+        try (CSVWriter writer = new CSVWriter(file, List.of("id", "name", "born"))) {
+            writer.writeRow(1, "Layla", LocalDate.of(1992, 3, 8));
+            writer.writeRow(2, "Omar", null);
+            writer.writeRow(3, "Nadia", LocalDate.of(1997, 1, 30));
+        }
+
+        // Change it. The changes are saved at the end of the try block.
+        try (CSVTable table = CSVTable.load(file)) {
+            CSVRecord record;
+            while ((record = table.next()) != null) {
+                if (record.value("born") == null) {
+                    table.set(record, "born", LocalDate.of(1974, 6, 21));
+                }
+            }
+            table.add(4, "Sami", null);
+        }
+
+        // Go through a table in batches
+        CSVTable table = CSVTable.load(file);
+        List<CSVRecord> batch;
+        while (!(batch = table.nextBatch(3)).isEmpty()) {
+            System.out.println("Batch of " + batch.size());
+        }
+
+        // Read one record at a time
+        try (CSVReader reader = new CSVReader(file)) {
+            CSVRecord record;
+            while ((record = reader.readRecord()) != null) {
+                System.out.println(record.text("name") + " " + record.value("born"));
+            }
+        }
+    }
+}
+---- end of Example.java -------------------------------------------------------
+
+It prints:
+
+Batch of 3
+Batch of 1
+Layla 1992-03-08
+Omar 1974-06-21
+Nadia 1997-01-30
+Sami null
+
+
+================================================================================
+9. USING THE JAR FILE, AND COMPILING
+================================================================================
+
+README.md explains how to build 3astec-csv.jar and how to run the tests. To use
+the jar, put it in one folder with Example.java and enter there:
+
+  javac -encoding UTF-8 -cp 3astec-csv.jar -d classes Example.java
+  java -cp "3astec-csv.jar;classes" Example
+
+On Linux and macOS, write : instead of ; in the second command.
+In an IDE, add 3astec-csv.jar to the libraries of your project.
+The jar has no program of its own, so double-clicking it does nothing useful.
